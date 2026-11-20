@@ -1,36 +1,124 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+export function resolveApiBase(
+  env: Record<string, string | undefined> | undefined = (
+    import.meta as unknown as { env?: Record<string, string | undefined> }
+  ).env
+): string {
+  const raw = env?.VITE_API_URL || env?.VITE_API_BASE_URL || '';
+  return raw.trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+}
 
-export async function apiGet<T>(path: string): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch(`${API_BASE}${path}`, { signal: controller.signal });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(text || `API error ${res.status}`);
+export function buildApiUrl(path: string, apiBase = resolveApiBase()): string {
+  const cleanBase = apiBase.trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  let normalizedPath = path.trim();
+  if (!normalizedPath.startsWith('/')) {
+    normalizedPath = `/${normalizedPath}`;
+  }
+  if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) {
+    normalizedPath = `/api${normalizedPath}`;
+  }
+  return `${cleanBase}${normalizedPath}`;
+}
+
+export async function parseApiResponse<T>(
+  res: Response,
+  url: string,
+  apiBase: string
+): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trimStart();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html');
+
+  if (!res.ok) {
+    if (looksLikeHtml) {
+      throw new Error(
+        `API request to ${url} failed with HTTP ${res.status} (received HTML instead of JSON${
+          !apiBase ? '; verify VITE_API_URL is configured' : ''
+        }).`
+      );
     }
-    return (await res.json()) as T;
+    if (rawText) {
+      try {
+        const errJson = JSON.parse(rawText) as {
+          error?: string;
+          detail?: string;
+          message?: string;
+        };
+        const msg = errJson.error || errJson.detail || errJson.message;
+        if (msg) {
+          throw new Error(msg);
+        }
+      } catch (e) {
+        if (e instanceof Error && e.name !== 'SyntaxError') {
+          throw e;
+        }
+      }
+      throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 200)}`);
+    }
+    throw new Error(`API error ${res.status} from ${url}`);
+  }
+
+  if (looksLikeHtml) {
+    throw new Error(
+      `API endpoint ${url} returned HTML instead of JSON. ${
+        !apiBase
+          ? 'VITE_API_URL is not configured in this build, so requests are hitting the frontend static host instead of the backend API.'
+          : 'Verify that VITE_API_URL points directly to the PahaadSafe API server and that the requested route exists.'
+      }`
+    );
+  }
+
+  if (!rawText) {
+    throw new Error(`API endpoint ${url} returned an empty response body.`);
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(
+      `API endpoint ${url} returned invalid JSON (content-type: ${contentType || 'unknown'}).`
+    );
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const apiBase = resolveApiBase();
+  const url = buildApiUrl(path, apiBase);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    return await parseApiResponse<T>(res, url, apiBase);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        `Request to ${url} timed out after 30s. If the Render backend is waking from sleep, please retry.`
+      );
+    }
+    if (err instanceof TypeError) {
+      throw new Error(
+        `Unable to reach API at ${url} (${err.message}). Verify the backend is running and CORS allows this origin.`
+      );
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
+export async function apiGet<T>(path: string): Promise<T> {
+  return requestJson<T>(path);
+}
+
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch(`${API_BASE}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({ error: `API error ${res.status}` }));
-      throw new Error((errBody as { error?: string }).error || `API error ${res.status}`);
-    }
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timer);
-  }
+  return requestJson<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }

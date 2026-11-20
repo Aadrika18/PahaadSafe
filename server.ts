@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { getDataStore } from './src/server/dataStore.js';
@@ -18,8 +19,57 @@ import type {
   VehicleType,
 } from './src/types/pahaadsafe.js';
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://pahaad-safe.vercel.app',
+  'https://pahaadsafe.vercel.app',
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+];
+
+function buildAllowedOrigins(): { allowAll: boolean; origins: Set<string> } {
+  const envRaw = process.env.CORS_ORIGINS || '';
+  const extra = envRaw
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const allowAll = extra.includes('*');
+  const origins = new Set(DEFAULT_ALLOWED_ORIGINS);
+  for (const o of extra) {
+    if (o !== '*') origins.add(o);
+  }
+  if (process.env.APP_URL) {
+    const appOrigin = process.env.APP_URL.trim().replace(/\/+$/, '');
+    if (appOrigin && appOrigin !== 'MY_APP_URL') {
+      origins.add(appOrigin);
+    }
+  }
+  return { allowAll, origins };
+}
+
 export function createApp() {
   const app = express();
+  const { allowAll, origins: allowedOrigins } = buildAllowedOrigins();
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      const normalizedOrigin = origin.replace(/\/+$/, '');
+      if (allowAll || allowedOrigins.has(normalizedOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', allowAll ? '*' : origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
 
   const store = getDataStore();
@@ -449,6 +499,10 @@ export function createApp() {
     });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   return app;
 }
 
@@ -464,10 +518,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({
+          status: 'ok',
+          service: 'PahaadSafe API',
+          health: '/api/health',
+        });
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {

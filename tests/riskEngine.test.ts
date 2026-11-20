@@ -1,5 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createApp } from '../server.js';
+import {
+  buildApiUrl,
+  parseApiResponse,
+  resolveApiBase,
+} from '../src/lib/api.js';
 import { getDataStore } from '../src/server/dataStore.js';
 import { evaluateMLBaseline } from '../src/server/mlEvaluator.js';
 import {
@@ -26,6 +33,110 @@ import type {
 } from '../src/types/pahaadsafe.js';
 
 const store = getDataStore();
+
+test('Frontend API URL builder: reads VITE_API_URL, avoids duplicate /api or trailing slashes, and rejects HTML responses cleanly', async () => {
+  assert.equal(
+    resolveApiBase({ VITE_API_URL: 'https://pahaadsafe-api.onrender.com/' }),
+    'https://pahaadsafe-api.onrender.com'
+  );
+  assert.equal(
+    resolveApiBase({ VITE_API_URL: 'https://pahaadsafe-api.onrender.com/api/' }),
+    'https://pahaadsafe-api.onrender.com'
+  );
+  assert.equal(
+    resolveApiBase({ VITE_API_BASE_URL: 'https://pahaadsafe-api.onrender.com' }),
+    'https://pahaadsafe-api.onrender.com'
+  );
+
+  assert.equal(
+    buildApiUrl('/api/overview', 'https://pahaadsafe-api.onrender.com/'),
+    'https://pahaadsafe-api.onrender.com/api/overview'
+  );
+  assert.equal(
+    buildApiUrl('/api/overview', 'https://pahaadsafe-api.onrender.com/api'),
+    'https://pahaadsafe-api.onrender.com/api/overview'
+  );
+  assert.equal(
+    buildApiUrl('/overview', 'https://pahaadsafe-api.onrender.com'),
+    'https://pahaadsafe-api.onrender.com/api/overview'
+  );
+  assert.equal(buildApiUrl('/api/overview', ''), '/api/overview');
+
+  // HTML 200 response (like Vercel SPA fallback) produces actionable error rather than SyntaxError
+  const htmlRes = new Response('<!doctype html><html><body>SPA</body></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  });
+  await assert.rejects(
+    () => parseApiResponse(htmlRes, '/api/overview', ''),
+    /returned HTML instead of JSON.*VITE_API_URL/
+  );
+
+  // HTML 502 error page produces concise HTTP error instead of dumping HTML
+  const badGatewayRes = new Response('<!DOCTYPE html><html>Bad Gateway</html>', {
+    status: 502,
+    headers: { 'content-type': 'text/html' },
+  });
+  await assert.rejects(
+    () => parseApiResponse(badGatewayRes, 'https://pahaadsafe-api.onrender.com/api/overview', 'https://pahaadsafe-api.onrender.com'),
+    /HTTP 502.*received HTML instead of JSON/
+  );
+
+  // Valid JSON succeeds
+  const okRes = new Response(JSON.stringify({ status: 'ok' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+  const parsed = await parseApiResponse<{ status: string }>(okRes, '/api/health', '');
+  assert.equal(parsed.status, 'ok');
+});
+
+test('Backend CORS & /api fallback: allows https://pahaad-safe.vercel.app and returns 404 JSON for unknown /api routes', async () => {
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. GET /api/health with Origin: https://pahaad-safe.vercel.app
+    const healthRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://pahaad-safe.vercel.app' },
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(
+      healthRes.headers.get('access-control-allow-origin'),
+      'https://pahaad-safe.vercel.app'
+    );
+    const healthJson = (await healthRes.json()) as { status: string; dataset_events: number };
+    assert.equal(healthJson.status, 'ok');
+    assert.equal(healthJson.dataset_events, 34);
+
+    // 2. OPTIONS preflight for POST /api/plan
+    const preflightRes = await fetch(`${baseUrl}/api/plan`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://pahaad-safe.vercel.app',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Content-Type',
+      },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(
+      preflightRes.headers.get('access-control-allow-origin'),
+      'https://pahaad-safe.vercel.app'
+    );
+    assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /POST/);
+
+    // 3. Unknown /api route returns 404 JSON instead of HTML
+    const notFoundRes = await fetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(notFoundRes.status, 404);
+    const notFoundJson = (await notFoundRes.json()) as { error: string };
+    assert.equal(notFoundJson.error, 'API endpoint not found');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 test('Data validation: loads exact repository datasets without fabrication', () => {
   assert.equal(store.events.length, 34);

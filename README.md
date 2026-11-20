@@ -85,11 +85,11 @@ uvicorn backend.app.main:app --reload --port 8000
 
 ### 1. Deploy Backend on Render
 1. Connect this GitHub repository to **Render** (`New -> Blueprint` or `New -> Web Service`).
-2. Render automatically detects `render.yaml` (`pip install -r backend/requirements.txt` and `uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT`).
-3. Set `CORS_ORIGINS` in the Render dashboard to your Vercel domain (e.g., `https://pahaadsafe.vercel.app`).
-4. Verify `/api/health` returns `200 OK` with `events: 34, closures: 33, segments: 12, routes: 5`.
+2. For the Node.js Express backend (`server.ts`), set Build Command to `npm install && npm run build` (or `npm install`) and Start Command to `npm start` (`NODE_ENV=production tsx server.ts`). (`render.yaml` also preserves the Python FastAPI option.)
+3. `server.ts` allows `https://pahaad-safe.vercel.app` by default; optionally set `CORS_ORIGINS` in Render to add custom frontend origins (comma-separated).
+4. Verify `/api/health` returns `200 OK` with `dataset_events: 34, dataset_closures: 33, dataset_segments: 12, dataset_routes: 5`.
 
 ### 2. Deploy Frontend on Vercel
 1. Import this repository into **Vercel** (Framework Preset: `Vite`, detected via `vercel.json`).
-2. Add environment variable `VITE_API_BASE_URL` pointing to your Render backend URL (e.g., `https://pahaadsafe-api.onrender.com`).
-3. Deploy and verify live Open-Meteo weather intelligence, interactive Leaflet maps, and PDF assessment downloads.
+2. Add environment variable `VITE_API_URL` pointing to your Render backend URL (e.g., `https://pahaadsafe-api.onrender.com`; `VITE_API_BASE_URL` is also supported as a fallback).
+3. Redeploy with build cache cleared (so Vite inlines `VITE_API_URL` at build time) and verify live Open-Meteo weather intelligence, interactive Leaflet maps, and PDF assessment downloads.
