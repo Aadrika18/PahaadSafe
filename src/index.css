@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #F7F8F6;
+    color: #172B21;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Restrained scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #F0F2EF;
+}
+::-webkit-scrollbar-thumb {
+  background: #C7CFC9;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9BA79E;
+}
+
+/* Leaflet map container overrides for crisp GIS presentation */
+.leaflet-container {
+  font-family: var(--font-sans);
+  background: #EEF1ED;
+}
+.leaflet-popup-content-wrapper {
+  border-radius: 6px;
+  border: 1px solid #D9DFD9;
+  box-shadow: 0 4px 12px rgba(23, 43, 33, 0.08);
+}
+.leaflet-popup-tip {
+  box-shadow: none;
+}
