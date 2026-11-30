@@ -1,17 +1,17 @@
+# Render Blueprint for the PahaadSafe API.
+# The live service runs the Node/Express backend (server.ts, all 11 endpoints).
+# The lighter FastAPI port in backend/ only has 5 endpoints and is NOT what the
+# Vercel frontend expects, so it is not deployed from this file.
 services:
   - type: web
     name: pahaadsafe-api
-    runtime: python
+    runtime: node
     plan: free
-    buildCommand: pip install -r backend/requirements.txt
-    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    buildCommand: npm install --include=dev
+    startCommand: npm start
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
-      - key: DATA_DIR
-        value: ./data
-      - key: WEATHER_CACHE_TTL_SECONDS
-        value: "900"
+      - key: NODE_VERSION
+        value: "22"
       - key: CORS_ORIGINS
         sync: false

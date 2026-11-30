@@ -38,8 +38,9 @@
 ├── ml/
 │   └── train_and_evaluate.py           # Scikit-learn LOYO-CV Random Forest & Logistic Regression pipeline
 ├── tests/riskEngine.test.ts            # Node/tsx test suite (data, missing data, closures, ML CV)
+├── tests/weatherRetry.test.ts          # Open-Meteo 429 retry/batching + API client cold-start retry tests
 ├── server.ts                           # Integrated Express + Vite full-stack server (port 3000)
-├── render.yaml                         # Render deployment specification
+├── render.yaml                         # Render deployment specification (Node/Express server.ts)
 ├── vercel.json                         # Vercel deployment specification
 └── frontend/.env.example               # Frontend VITE_API_BASE_URL config
 ```
@@ -85,7 +86,7 @@ uvicorn backend.app.main:app --reload --port 8000
 
 ### 1. Deploy Backend on Render
 1. Connect this GitHub repository to **Render** (`New -> Blueprint` or `New -> Web Service`).
-2. For the Node.js Express backend (`server.ts`), set Build Command to `npm install && npm run build` (or `npm install`) and Start Command to `npm start` (`NODE_ENV=production tsx server.ts`). (`render.yaml` also preserves the Python FastAPI option.)
+2. For the Node.js Express backend (`server.ts`), set Build Command to `npm install && npm run build` (or `npm install`) and Start Command to `npm start` (`NODE_ENV=production tsx server.ts`). `render.yaml` describes this Node service. The Python FastAPI port in `backend/` has only 5 endpoints and is not what the frontend calls.
 3. `server.ts` allows `https://pahaad-safe.vercel.app` by default; optionally set `CORS_ORIGINS` in Render to add custom frontend origins (comma-separated).
 4. Verify `/api/health` returns `200 OK` with `dataset_events: 34, dataset_closures: 33, dataset_segments: 12, dataset_routes: 5`.
 

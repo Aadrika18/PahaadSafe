@@ -85,29 +85,52 @@ export async function parseApiResponse<T>(
   }
 }
 
+// Render's free tier sleeps after ~15 min idle and can take 30-60 s to wake.
+// Every PahaadSafe endpoint is read-only (POST /plan and /simulate only compute),
+// so retrying a timed-out or gateway-failed request is safe.
+const REQUEST_TIMEOUT_MS = 60000;
+const MAX_ATTEMPTS = 3;
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const apiBase = resolveApiBase();
   const url = buildApiUrl(path, apiBase);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
 
-  try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
-    return await parseApiResponse<T>(res, url, apiBase);
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error(
-        `Request to ${url} timed out after 30s. If the Render backend is waking from sleep, please retry.`
-      );
+  for (let attempt = 1; ; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const isLast = attempt >= MAX_ATTEMPTS;
+
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (RETRYABLE_STATUS.has(res.status) && !isLast) {
+        await wait(2000 * attempt);
+        continue;
+      }
+      return await parseApiResponse<T>(res, url, apiBase);
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const isNetwork = err instanceof TypeError;
+      if ((isTimeout || isNetwork) && !isLast) {
+        await wait(2000 * attempt);
+        continue;
+      }
+      if (isTimeout) {
+        throw new Error(
+          `Request to ${url} timed out after ${MAX_ATTEMPTS} attempts. The Render backend may still be waking from sleep; please reload in a minute.`
+        );
+      }
+      if (isNetwork) {
+        throw new Error(
+          `Unable to reach API at ${url} (${(err as Error).message}). Verify the backend is running and CORS allows this origin.`
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    if (err instanceof TypeError) {
-      throw new Error(
-        `Unable to reach API at ${url} (${err.message}). Verify the backend is running and CORS allows this origin.`
-      );
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
