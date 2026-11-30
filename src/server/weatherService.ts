@@ -78,7 +78,32 @@ interface OpenMeteoSingleResponse {
 }
 
 let cachedWeather: { expiresAt: number; bundle: CorridorWeatherBundle } | null = null;
+let failureCache: { until: number; bundle: CorridorWeatherBundle } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const FAILURE_COOLDOWN_MS = 60 * 1000; // do not hammer Open-Meteo after a failure
+const MAX_ATTEMPTS = 3;
+const REQUEST_TIMEOUT_MS = 15000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Retries only on HTTP 429 / 5xx (rate limit or upstream trouble). Thrown network errors are not retried.
+async function fetchWithRetry(url: string): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if ((res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS) {
+        const retryAfter = Number(res.headers?.get?.('retry-after'));
+        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 5) * 1000 : 1500 * attempt);
+        continue;
+      }
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
 
 async function fetchNodeWeather(node: CorridorNodeMeta): Promise<{
   node: CorridorNodeMeta;
@@ -98,11 +123,10 @@ async function fetchNodeWeather(node: CorridorNodeMeta): Promise<{
   });
 
   const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = undefined;
 
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetchWithRetry(url);
     if (!res.ok) {
       throw new Error(`Open-Meteo HTTP ${res.status}`);
     }
@@ -164,9 +188,16 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
   if (!forceRefresh && cachedWeather && now < cachedWeather.expiresAt) {
     return cachedWeather.bundle;
   }
+  if (!forceRefresh && failureCache && now < failureCache.until) {
+    return failureCache.bundle;
+  }
 
   try {
-    const results = await Promise.all(CORRIDOR_NODES.map((n) => fetchNodeWeather(n)));
+    // Sequential (not parallel) requests are gentler on shared-IP rate limits.
+    const results = [];
+    for (const n of CORRIDOR_NODES) {
+      results.push(await fetchNodeWeather(n));
+    }
     const nodes: CorridorWeatherBundle['nodes'] = {};
     for (const r of results) {
       nodes[r.node.node_id] = {
@@ -199,17 +230,18 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
     };
 
     cachedWeather = { expiresAt: now + CACHE_TTL_MS, bundle };
+    failureCache = null;
     return bundle;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Open-Meteo request failed';
+    let failed: CorridorWeatherBundle;
     if (cachedWeather) {
-      return {
+      failed = {
         ...cachedWeather.bundle,
         status: 'degraded',
         error_message: `Using cached forecast due to upstream error: ${message}`,
       };
-    }
-    return {
+    } else failed = {
       status: 'unavailable',
       source: 'Open-Meteo Forecast API',
       retrieved_at_utc: new Date().toISOString(),
@@ -219,9 +251,12 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
       error_message: message,
       nodes: {},
     };
+    failureCache = { until: now + FAILURE_COOLDOWN_MS, bundle: failed };
+    return failed;
   }
 }
 
 export function clearWeatherCacheForTest(): void {
   cachedWeather = null;
+  failureCache = null;
 }
