@@ -105,14 +105,68 @@ async function fetchWithRetry(url: string): Promise<Response> {
   }
 }
 
-async function fetchNodeWeather(node: CorridorNodeMeta): Promise<{
+type NodeWeather = {
   node: CorridorNodeMeta;
   hourly: WeatherForecastPoint[];
   daily: DailyWeatherSummary[];
-}> {
+};
+
+function parseNodeWeather(node: CorridorNodeMeta, json: OpenMeteoSingleResponse): NodeWeather {
+  const h = json.hourly;
+  const hourly: WeatherForecastPoint[] = [];
+  if (h?.time) {
+    for (let i = 0; i < h.time.length; i++) {
+      const wCode = h.weather_code?.[i] ?? 0;
+      hourly.push({
+        time: h.time[i],
+        precipitation_mm: Number((h.precipitation?.[i] ?? 0).toFixed(2)),
+        rain_mm: Number((h.rain?.[i] ?? h.precipitation?.[i] ?? 0).toFixed(2)),
+        temperature_c: Number((h.temperature_2m?.[i] ?? 0).toFixed(1)),
+        relative_humidity_pct: Math.round(h.relative_humidity_2m?.[i] ?? 0),
+        wind_speed_kmh: Number((h.wind_speed_10m?.[i] ?? 0).toFixed(1)),
+        weather_code: wCode,
+        weather_label: decodeWmoWeatherCode(wCode),
+      });
+    }
+  }
+
+  const d = json.daily;
+  const daily: DailyWeatherSummary[] = [];
+  const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+  if (d?.time) {
+    for (let i = 0; i < d.time.length; i++) {
+      const pSum = Number((d.precipitation_sum?.[i] ?? 0).toFixed(2));
+      const pPrev1 = i >= 1 ? d.precipitation_sum?.[i - 1] ?? 0 : 0;
+      const pPrev2 = i >= 2 ? d.precipitation_sum?.[i - 2] ?? 0 : 0;
+      const rain72h = Number((pSum + pPrev1 + pPrev2).toFixed(2));
+      const wCode = d.weather_code?.[i] ?? 0;
+      const dateStr = d.time[i];
+      daily.push({
+        date: dateStr,
+        precipitation_sum_mm: pSum,
+        precipitation_hours: Number((d.precipitation_hours?.[i] ?? 0).toFixed(1)),
+        temp_max_c: Number((d.temperature_2m_max?.[i] ?? 0).toFixed(1)),
+        temp_min_c: Number((d.temperature_2m_min?.[i] ?? 0).toFixed(1)),
+        wind_max_kmh: Number((d.wind_speed_10m_max?.[i] ?? 0).toFixed(1)),
+        weather_code: wCode,
+        weather_label: decodeWmoWeatherCode(wCode),
+        rain_72h_rolling_mm: rain72h,
+        is_past_observation_window: dateStr < todayIst,
+      });
+    }
+  }
+
+  return { node, hourly, daily };
+}
+
+// One HTTP request for all corridor nodes: Open-Meteo accepts comma-separated
+// coordinates and returns a JSON list in the same order. Three requests per
+// refresh from Render's shared IP were what triggered HTTP 429.
+async function fetchAllNodesWeather(nodes: CorridorNodeMeta[]): Promise<NodeWeather[]> {
   const params = new URLSearchParams({
-    latitude: String(node.latitude),
-    longitude: String(node.longitude),
+    latitude: nodes.map((n) => n.latitude).join(','),
+    longitude: nodes.map((n) => n.longitude).join(','),
     hourly:
       'temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m',
     daily:
@@ -123,64 +177,18 @@ async function fetchNodeWeather(node: CorridorNodeMeta): Promise<{
   });
 
   const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
-  const timer = undefined;
-
-  try {
-    const res = await fetchWithRetry(url);
-    if (!res.ok) {
-      throw new Error(`Open-Meteo HTTP ${res.status}`);
-    }
-    const json = (await res.json()) as OpenMeteoSingleResponse;
-
-    const h = json.hourly;
-    const hourly: WeatherForecastPoint[] = [];
-    if (h?.time) {
-      for (let i = 0; i < h.time.length; i++) {
-        const wCode = h.weather_code?.[i] ?? 0;
-        hourly.push({
-          time: h.time[i],
-          precipitation_mm: Number((h.precipitation?.[i] ?? 0).toFixed(2)),
-          rain_mm: Number((h.rain?.[i] ?? h.precipitation?.[i] ?? 0).toFixed(2)),
-          temperature_c: Number((h.temperature_2m?.[i] ?? 0).toFixed(1)),
-          relative_humidity_pct: Math.round(h.relative_humidity_2m?.[i] ?? 0),
-          wind_speed_kmh: Number((h.wind_speed_10m?.[i] ?? 0).toFixed(1)),
-          weather_code: wCode,
-          weather_label: decodeWmoWeatherCode(wCode),
-        });
-      }
-    }
-
-    const d = json.daily;
-    const daily: DailyWeatherSummary[] = [];
-    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-
-    if (d?.time) {
-      for (let i = 0; i < d.time.length; i++) {
-        const pSum = Number((d.precipitation_sum?.[i] ?? 0).toFixed(2));
-        const pPrev1 = i >= 1 ? d.precipitation_sum?.[i - 1] ?? 0 : 0;
-        const pPrev2 = i >= 2 ? d.precipitation_sum?.[i - 2] ?? 0 : 0;
-        const rain72h = Number((pSum + pPrev1 + pPrev2).toFixed(2));
-        const wCode = d.weather_code?.[i] ?? 0;
-        const dateStr = d.time[i];
-        daily.push({
-          date: dateStr,
-          precipitation_sum_mm: pSum,
-          precipitation_hours: Number((d.precipitation_hours?.[i] ?? 0).toFixed(1)),
-          temp_max_c: Number((d.temperature_2m_max?.[i] ?? 0).toFixed(1)),
-          temp_min_c: Number((d.temperature_2m_min?.[i] ?? 0).toFixed(1)),
-          wind_max_kmh: Number((d.wind_speed_10m_max?.[i] ?? 0).toFixed(1)),
-          weather_code: wCode,
-          weather_label: decodeWmoWeatherCode(wCode),
-          rain_72h_rolling_mm: rain72h,
-          is_past_observation_window: dateStr < todayIst,
-        });
-      }
-    }
-
-    return { node, hourly, daily };
-  } finally {
-    clearTimeout(timer);
+  const res = await fetchWithRetry(url);
+  if (!res.ok) {
+    throw new Error(`Open-Meteo HTTP ${res.status}`);
   }
+  const json = (await res.json()) as OpenMeteoSingleResponse | OpenMeteoSingleResponse[];
+  const list = Array.isArray(json) ? json : [json];
+  if (list.length !== nodes.length) {
+    throw new Error(
+      `Open-Meteo returned ${list.length} location(s), expected ${nodes.length}`
+    );
+  }
+  return nodes.map((node, i) => parseNodeWeather(node, list[i]));
 }
 
 export async function getCorridorWeather(forceRefresh = false): Promise<CorridorWeatherBundle> {
@@ -193,11 +201,7 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
   }
 
   try {
-    // Sequential (not parallel) requests are gentler on shared-IP rate limits.
-    const results = [];
-    for (const n of CORRIDOR_NODES) {
-      results.push(await fetchNodeWeather(n));
-    }
+    const results = await fetchAllNodesWeather(CORRIDOR_NODES);
     const nodes: CorridorWeatherBundle['nodes'] = {};
     for (const r of results) {
       nodes[r.node.node_id] = {

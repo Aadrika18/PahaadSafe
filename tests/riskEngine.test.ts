@@ -322,7 +322,7 @@ test('Weather service caching and failure states: handles ok -> degraded stale c
 
     // 2. Upstream succeeds => ok + caches bundle
     globalThis.fetch = (async () =>
-      new Response(JSON.stringify(makeMockOpenMeteoPayload()), {
+      new Response(JSON.stringify([makeMockOpenMeteoPayload(), makeMockOpenMeteoPayload(), makeMockOpenMeteoPayload()]), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })) as typeof fetch;
