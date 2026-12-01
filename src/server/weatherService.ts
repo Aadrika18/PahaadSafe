@@ -3,6 +3,7 @@ import type {
   DailyWeatherSummary,
   WeatherForecastPoint,
 } from '../types/pahaadsafe.js';
+import { buildCorridorForecastUrl } from '../lib/openMeteoRequest.js';
 
 interface CorridorNodeMeta {
   node_id: string;
@@ -164,19 +165,7 @@ function parseNodeWeather(node: CorridorNodeMeta, json: OpenMeteoSingleResponse)
 // coordinates and returns a JSON list in the same order. Three requests per
 // refresh from Render's shared IP were what triggered HTTP 429.
 async function fetchAllNodesWeather(nodes: CorridorNodeMeta[]): Promise<NodeWeather[]> {
-  const params = new URLSearchParams({
-    latitude: nodes.map((n) => n.latitude).join(','),
-    longitude: nodes.map((n) => n.longitude).join(','),
-    hourly:
-      'temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m',
-    daily:
-      'weather_code,precipitation_sum,precipitation_hours,temperature_2m_max,temperature_2m_min,wind_speed_10m_max',
-    timezone: 'Asia/Kolkata',
-    forecast_days: '14',
-    past_days: '3',
-  });
-
-  const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+  const url = buildCorridorForecastUrl();
   const res = await fetchWithRetry(url);
   if (!res.ok) {
     throw new Error(`Open-Meteo HTTP ${res.status}`);
@@ -191,6 +180,39 @@ async function fetchAllNodesWeather(nodes: CorridorNodeMeta[]): Promise<NodeWeat
   return nodes.map((node, i) => parseNodeWeather(node, list[i]));
 }
 
+function buildOkBundle(results: NodeWeather[], source: string): CorridorWeatherBundle {
+  const nodes: CorridorWeatherBundle['nodes'] = {};
+  for (const r of results) {
+    nodes[r.node.node_id] = {
+      ...r.node,
+      hourly: r.hourly,
+      daily: r.daily,
+    };
+  }
+
+  const midDaily = nodes['CORR_MID_GALOGI']?.daily || [];
+  const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const futureOrToday = midDaily.filter((d) => d.date >= todayIst);
+  const horizonStart = midDaily.length > 0 ? midDaily[0].date : null;
+  const horizonEnd =
+    futureOrToday.length > 0
+      ? futureOrToday[futureOrToday.length - 1].date
+      : midDaily.length > 0
+        ? midDaily[midDaily.length - 1].date
+        : null;
+
+  return {
+    status: 'ok',
+    source,
+    retrieved_at_utc: new Date().toISOString(),
+    timezone: 'Asia/Kolkata (IST)',
+    forecast_horizon_start: horizonStart,
+    forecast_horizon_end: horizonEnd,
+    error_message: null,
+    nodes,
+  };
+}
+
 export async function getCorridorWeather(forceRefresh = false): Promise<CorridorWeatherBundle> {
   const now = Date.now();
   if (!forceRefresh && cachedWeather && now < cachedWeather.expiresAt) {
@@ -202,36 +224,10 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
 
   try {
     const results = await fetchAllNodesWeather(CORRIDOR_NODES);
-    const nodes: CorridorWeatherBundle['nodes'] = {};
-    for (const r of results) {
-      nodes[r.node.node_id] = {
-        ...r.node,
-        hourly: r.hourly,
-        daily: r.daily,
-      };
-    }
-
-    const midDaily = nodes['CORR_MID_GALOGI']?.daily || [];
-    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-    const futureOrToday = midDaily.filter((d) => d.date >= todayIst);
-    const horizonStart = midDaily.length > 0 ? midDaily[0].date : null;
-    const horizonEnd =
-      futureOrToday.length > 0
-        ? futureOrToday[futureOrToday.length - 1].date
-        : midDaily.length > 0
-          ? midDaily[midDaily.length - 1].date
-          : null;
-
-    const bundle: CorridorWeatherBundle = {
-      status: 'ok',
-      source: 'Open-Meteo Forecast API (best_match seamless multi-model, Asia/Kolkata)',
-      retrieved_at_utc: new Date().toISOString(),
-      timezone: 'Asia/Kolkata (IST)',
-      forecast_horizon_start: horizonStart,
-      forecast_horizon_end: horizonEnd,
-      error_message: null,
-      nodes,
-    };
+    const bundle = buildOkBundle(
+      results,
+      'Open-Meteo Forecast API (best_match seamless multi-model, Asia/Kolkata)'
+    );
 
     cachedWeather = { expiresAt: now + CACHE_TTL_MS, bundle };
     failureCache = null;
@@ -258,6 +254,116 @@ export async function getCorridorWeather(forceRefresh = false): Promise<Corridor
     failureCache = { until: now + FAILURE_COOLDOWN_MS, bundle: failed };
     return failed;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Browser relay fallback.
+// Open-Meteo sometimes rate-limits (HTTP 429) the shared outbound IP of the
+// free Render instance for hours, while the same request from a visitor's
+// browser succeeds. When the server has no fresh forecast, the frontend fetches
+// the identical batched request (src/lib/openMeteoRequest.ts) and posts the raw
+// Open-Meteo JSON here. It is only accepted after strict shape and range checks,
+// only while the server lacks a fresh forecast, and it is labelled as relayed.
+// ---------------------------------------------------------------------------
+
+export const RELAYED_SOURCE_LABEL =
+  "Open-Meteo Forecast API (relayed by visitor's browser; server was rate-limited)";
+
+const COORD_TOLERANCE_DEG = 0.2; // Open-Meteo snaps coordinates to its model grid
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isNumOrNull = (v: unknown) => v === null || isNum(v);
+
+function checkSeries(
+  values: unknown,
+  length: number,
+  min: number,
+  max: number,
+  name: string
+): string | null {
+  if (!Array.isArray(values) || values.length !== length) return `${name}: wrong length`;
+  for (const v of values) {
+    if (!isNumOrNull(v)) return `${name}: non-numeric value`;
+    if (isNum(v) && (v < min || v > max)) return `${name}: value ${v} out of range`;
+  }
+  return null;
+}
+
+export function validateRelayedForecast(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return 'expected a JSON list of locations';
+  if (raw.length !== CORRIDOR_NODES.length) {
+    return `expected ${CORRIDOR_NODES.length} locations, got ${raw.length}`;
+  }
+  const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  const hourRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+
+  for (let i = 0; i < raw.length; i++) {
+    const loc = raw[i] as Record<string, any>;
+    const node = CORRIDOR_NODES[i];
+    if (!loc || typeof loc !== 'object') return `location ${i}: not an object`;
+    if (!isNum(loc.latitude) || Math.abs(loc.latitude - node.latitude) > COORD_TOLERANCE_DEG ||
+        !isNum(loc.longitude) || Math.abs(loc.longitude - node.longitude) > COORD_TOLERANCE_DEG) {
+      return `location ${i}: coordinates do not match ${node.node_id}`;
+    }
+    if (loc.timezone !== 'Asia/Kolkata') return `location ${i}: timezone must be Asia/Kolkata`;
+
+    const h = loc.hourly;
+    if (!h || !Array.isArray(h.time) || h.time.length < 24 || h.time.length > 24 * 18) {
+      return `location ${i}: hourly series missing or wrong size`;
+    }
+    if (!h.time.every((t: unknown) => typeof t === 'string' && hourRe.test(t))) {
+      return `location ${i}: bad hourly timestamps`;
+    }
+    const n = h.time.length;
+    const hourlyErr =
+      checkSeries(h.temperature_2m, n, -50, 60, 'temperature_2m') ||
+      checkSeries(h.relative_humidity_2m, n, 0, 100, 'relative_humidity_2m') ||
+      checkSeries(h.precipitation, n, 0, 300, 'precipitation') ||
+      checkSeries(h.rain, n, 0, 300, 'rain') ||
+      checkSeries(h.weather_code, n, 0, 99, 'weather_code') ||
+      checkSeries(h.wind_speed_10m, n, 0, 300, 'wind_speed_10m');
+    if (hourlyErr) return `location ${i}: ${hourlyErr}`;
+
+    const d = loc.daily;
+    if (!d || !Array.isArray(d.time) || d.time.length < 7 || d.time.length > 18) {
+      return `location ${i}: daily series missing or wrong size`;
+    }
+    if (!d.time.every((t: unknown) => typeof t === 'string' && dateRe.test(t))) {
+      return `location ${i}: bad daily dates`;
+    }
+    if (!d.time.includes(todayIst)) return `location ${i}: forecast does not cover today (${todayIst})`;
+    const m = d.time.length;
+    const dailyErr =
+      checkSeries(d.weather_code, m, 0, 99, 'daily weather_code') ||
+      checkSeries(d.precipitation_sum, m, 0, 1500, 'precipitation_sum') ||
+      checkSeries(d.precipitation_hours, m, 0, 24, 'precipitation_hours') ||
+      checkSeries(d.temperature_2m_max, m, -50, 60, 'temperature_2m_max') ||
+      checkSeries(d.temperature_2m_min, m, -50, 60, 'temperature_2m_min') ||
+      checkSeries(d.wind_speed_10m_max, m, 0, 300, 'wind_speed_10m_max');
+    if (dailyErr) return `location ${i}: ${dailyErr}`;
+  }
+  return null;
+}
+
+export type RelayResult =
+  | { accepted: true; status: 'ok' }
+  | { accepted: false; reason: string; invalid: boolean };
+
+export function ingestRelayedForecast(raw: unknown): RelayResult {
+  const now = Date.now();
+  if (cachedWeather && now < cachedWeather.expiresAt && cachedWeather.bundle.status === 'ok') {
+    return { accepted: false, reason: 'server already has a fresh forecast', invalid: false };
+  }
+  const problem = validateRelayedForecast(raw);
+  if (problem) return { accepted: false, reason: problem, invalid: true };
+
+  const list = raw as OpenMeteoSingleResponse[];
+  const results = CORRIDOR_NODES.map((node, i) => parseNodeWeather(node, list[i]));
+  const bundle = buildOkBundle(results, RELAYED_SOURCE_LABEL);
+  cachedWeather = { expiresAt: now + CACHE_TTL_MS, bundle };
+  failureCache = null;
+  return { accepted: true, status: 'ok' };
 }
 
 export function clearWeatherCacheForTest(): void {
