@@ -88,7 +88,8 @@ uvicorn backend.app.main:app --reload --port 8000
 1. Connect this GitHub repository to **Render** (`New -> Blueprint` or `New -> Web Service`).
 2. For the Node.js Express backend (`server.ts`), set Build Command to `npm install && npm run build` (or `npm install`) and Start Command to `npm start` (`NODE_ENV=production tsx server.ts`). `render.yaml` describes this Node service. The Python FastAPI port in `backend/` has only 5 endpoints and is not what the frontend calls.
 3. `server.ts` allows `https://pahaad-safe.vercel.app` by default; optionally set `CORS_ORIGINS` in Render to add custom frontend origins (comma-separated).
-4. Verify `/api/health` returns `200 OK` with `dataset_events: 34, dataset_closures: 33, dataset_segments: 12, dataset_routes: 5`.
+4. Weather fallback: Open-Meteo can rate-limit (HTTP 429) Render's shared server IP. When that happens the frontend fetches the same Open-Meteo request from the visitor's browser and posts it to `POST /api/weather/relay`; the server validates it (3 corridor locations, matching coordinates, Asia/Kolkata timezone, covers today, physically plausible values) and labels it as relayed. If that also fails, risk stays `Unknown` as before.
+5. Verify `/api/health` returns `200 OK` with `dataset_events: 34, dataset_closures: 33, dataset_segments: 12, dataset_routes: 5`.
 
 ### 2. Deploy Frontend on Vercel
 1. Import this repository into **Vercel** (Framework Preset: `Vite`, detected via `vercel.json`).

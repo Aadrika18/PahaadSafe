@@ -1,3 +1,5 @@
+import { buildCorridorForecastUrl } from './openMeteoRequest';
+
 export function resolveApiBase(
   env: Record<string, string | undefined> | undefined = (
     import.meta as unknown as { env?: Record<string, string | undefined> }
@@ -134,11 +136,55 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Weather relay fallback.
+// Open-Meteo can rate-limit (HTTP 429) the free Render server's shared IP for
+// hours, while the same request from the visitor's browser works. Before the
+// first API call of a page view, ask the server whether it has a forecast; if
+// not, fetch the identical Open-Meteo request here and hand the raw JSON to the
+// server, which validates it before using it. If anything fails, the app simply
+// shows "Unknown" as before; it never invents weather.
+// ---------------------------------------------------------------------------
+
+const RELAY_RECHECK_MS = 10 * 60 * 1000;
+let relayCheck: { at: number; promise: Promise<void> } | null = null;
+
+export async function relayForecastIfServerLacksIt(): Promise<void> {
+  try {
+    const w = await requestJson<{ forecast?: { status?: string } }>('/api/weather');
+    if (w.forecast?.status === 'ok') return;
+
+    const res = await fetch(buildCorridorForecastUrl());
+    if (!res.ok) return;
+    const data: unknown = await res.json();
+
+    await requestJson('/api/weather/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+  } catch {
+    // Leave the server's honest "unavailable" state in place.
+  }
+}
+
+function ensureServerWeather(): Promise<void> {
+  // Browser only: the Node test suite calls apiGet/apiPost with mocked fetch.
+  if (typeof window === 'undefined') return Promise.resolve();
+  const now = Date.now();
+  if (!relayCheck || now - relayCheck.at > RELAY_RECHECK_MS) {
+    relayCheck = { at: now, promise: relayForecastIfServerLacksIt() };
+  }
+  return relayCheck.promise;
+}
+
 export async function apiGet<T>(path: string): Promise<T> {
+  await ensureServerWeather();
   return requestJson<T>(path);
 }
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
+  await ensureServerWeather();
   return requestJson<T>(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

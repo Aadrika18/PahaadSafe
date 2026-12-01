@@ -12,7 +12,7 @@ import {
   buildPlanAssessment,
   runHypotheticalSimulation,
 } from './src/server/riskEngine.js';
-import { CORRIDOR_NODES, getCorridorWeather } from './src/server/weatherService.js';
+import { CORRIDOR_NODES, getCorridorWeather, ingestRelayedForecast } from './src/server/weatherService.js';
 import type {
   PlanRequest,
   SimulationRequest,
@@ -366,6 +366,16 @@ export function createApp() {
       imd_daily_monsoon_count: store.imdDailyMonsoonBaseline.length,
       source_inventory: store.rainfallSourceInventory,
     });
+  });
+
+  // Browser relay fallback: see ingestRelayedForecast in src/server/weatherService.ts.
+  app.post('/api/weather/relay', (req, res) => {
+    const result = ingestRelayedForecast(req.body);
+    if (!result.accepted && result.invalid) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
   });
 
   app.get('/api/historical', (req, res) => {
